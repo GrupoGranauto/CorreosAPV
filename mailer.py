@@ -289,6 +289,27 @@ class GmailSender:
             scopes=[GMAIL_SEND_SCOPE],
         )
         self._session = AuthorizedSession(creds)
+        self._token_check = None  # (ok, error, timestamp)
+
+    TOKEN_CHECK_TTL = 300  # segundos entre verificaciones reales del token
+
+    def check_token(self, force: bool = False):
+        """
+        Verifica de verdad el refresh token pidiéndole a Google un access token nuevo.
+        Regresa (ok, error). El resultado se guarda TOKEN_CHECK_TTL segundos para no
+        llamar a Google en cada /health. No envía ningún correo.
+        """
+        now = time.time()
+        if not force and self._token_check and now - self._token_check[2] < self.TOKEN_CHECK_TTL:
+            return self._token_check[0], self._token_check[1]
+        from google.auth.transport.requests import Request
+        try:
+            self._session.credentials.refresh(Request())
+            ok, error = True, None
+        except Exception as err:
+            ok, error = False, f"{type(err).__name__}: {str(err)[:200]}"
+        self._token_check = (ok, error, now)
+        return ok, error
 
     @classmethod
     def from_env(cls):

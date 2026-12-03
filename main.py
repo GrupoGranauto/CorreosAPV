@@ -6,6 +6,7 @@ from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 import worker
@@ -44,6 +45,13 @@ if not gmail_sender:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     stop_event = None
+    if gmail_sender:
+        ok, error = gmail_sender.check_token(force=True)
+        if ok:
+            logger.info(f"Token de Gmail válido para {gmail_sender.sender}.")
+        else:
+            logger.error(f"Google rechazó el token de Gmail ({error}). No se podrán enviar invitaciones: "
+                         "renueva GMAIL_REFRESH_TOKEN (configurar_railway.py auth) y redespliega.")
     if WORKER_ENABLED:
         stop_event = worker.start_in_background()
     else:
@@ -131,15 +139,27 @@ def read_root():
 
 @app.get("/health")
 def health_check():
-    """Estado del worker y de la configuración de Gmail."""
-    healthy = worker.status["running"] and worker.status["last_error"] is None
-    return {
+    """
+    Estado del worker y de Gmail. El token de Gmail se verifica de verdad con Google
+    (resultado guardado 5 min). Responde 503 si el worker o el token fallan, para que
+    un monitor lo detecte antes de que un APV se quede sin su invitación.
+    """
+    worker_ok = worker.status["running"] and worker.status["last_error"] is None
+    if gmail_sender:
+        token_ok, token_error = gmail_sender.check_token()
+    else:
+        token_ok, token_error = False, "Gmail API no configurada"
+    healthy = worker_ok and token_ok
+    body = {
         "status": "healthy" if healthy else "degraded",
         "gmail_configured": gmail_sender is not None,
+        "gmail_token_ok": token_ok,
+        "gmail_error": token_error,
         "sender": gmail_sender.from_address if gmail_sender else None,
         "gmail_account": gmail_sender.sender if gmail_sender else None,
         "worker": worker.status,
     }
+    return JSONResponse(body, status_code=200 if healthy else 503)
 
 
 # ----------------------------------------------------
