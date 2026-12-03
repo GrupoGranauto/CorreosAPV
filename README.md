@@ -1,6 +1,6 @@
 # 📅 Servicio de Invitaciones de Calendario APV
 
-Envía una invitación de calendario (correo HTML + `.ics` con botones Sí/No/Quizás) al Asesor Profesional de Ventas (APV) cada vez que se agenda una cita en Kommo.
+Envía una invitación de calendario (correo HTML + `.ics` con botones Sí/No/Quizás) al Asesor Profesional de Ventas (APV) cada vez que se agenda una cita en Kommo, y junto con ella un WhatsApp al APV pidiéndole que revise su correo.
 
 ## Cómo funciona
 
@@ -15,13 +15,27 @@ Apps Script "prospectos" de la hoja Leads-Kommo-Seekop
                                              ▲  ARRAYFORMULA sobre Citados (APV, correo, fecha, etc.)
                                              │
 Coolify: worker.py (cada 15 s) ──────────────┘  lee filas con L = ✔ y M ≠ "Enviado"
-   └─► Gmail API ──► correo al APV ──► M = "Enviado ✓ — fecha"
+   ├─► Gmail API ──► correo al APV ──► M = "Enviado ✓ — fecha"
+   └─► WhatsApp (plantilla cita_agendada_asesor) al teléfono del APV en "Datos APV"
+                                    ──► M = "Enviado ✓ — fecha · WhatsApp ✓"
 ```
 
 - **Remitente:** la cuenta autorizada por OAuth, hoy `notificaciones@autoinsights.mx` (desde el 3-dic-2026; antes `bdccenter@grupogranauto.mx`). Gmail reconoce el `.ics` y muestra **"Añadir al calendario"**; el organizador del evento es esa misma cuenta.
 - **Zona horaria:** el worker interpreta fecha/hora con la zona de la hoja (Archivo › Configuración; hoy `America/Hermosillo`).
 - **Citas pasadas:** no se envían; se marcan `Omitido — la cita ya pasó` y se desmarca la casilla.
 - **Errores:** se escriben en M como `ERROR: ...` y se desmarca la casilla. Para reintentar, corrige el dato y vuelve a marcar la casilla.
+- **WhatsApp:** sale después del correo, desde el número de GranAuto - AutoInsights (el mismo de WebHook-Seekop). El teléfono se busca en "Datos APV" por `CORREO` (y por `APV_KOMMO` si no aparece). Si falla, el correo queda igual como enviado y M dice por qué, p. ej. `· WhatsApp ✗ sin teléfono en Datos APV`. No se reintenta solo.
+
+## Switches (pestaña "Avisos")
+
+En la tabla **Tipo | Estado** de la pestaña "Avisos" (la misma de los masivos de WebHook-Seekop y DealerOn):
+
+| Casilla | Qué controla |
+|---|---|
+| **Correos Citas APV** | Si se mandan las invitaciones. Apagada, las filas se quedan pendientes y salen al volver a encenderla; las citas que ya pasaron se omiten. |
+| **Mensajes Citas APV** | Si junto con cada invitación se manda el WhatsApp al APV. |
+
+Se leen cada minuto. Si falta la fila, ese envío queda encendido.
 - **Por qué Gmail API y no SMTP:** se eligió cuando corría en Railway (bloqueaba SMTP en planes sin costo); la Gmail API usa HTTPS y sigue funcionando igual en Coolify.
 
 ## Archivos
@@ -31,6 +45,7 @@ Coolify: worker.py (cada 15 s) ──────────────┘  le
 | `main.py` | FastAPI: arranca el worker en segundo plano, expone `/`, `/health` y `POST /webhook` (envío directo con `X-API-Key`). |
 | `worker.py` | Lee la hoja "Calendar" y procesa las filas pendientes. También corre solo: `python worker.py`. |
 | `mailer.py` | Arma el correo (texto, HTML con logo, `.ics`) y lo envía por Gmail API. |
+| `avisos.py` | Lee los switches de "Avisos", busca el teléfono del APV en "Datos APV" y manda el WhatsApp. |
 | `apps_script/Citas-Calendar.gs` | **Copia de lo que está en producción**: recepción de citas dentro del Apps Script "prospectos" (ver abajo). |
 | `appsscript.js` | Versión original e independiente del receptor (su propio `doPost`). **Ya no se usa**: se deja como referencia. |
 | `configurar_railway.py` | Autoriza la cuenta remitente y manda una prueba (`auth`, `prueba`). Los pasos `railway`/`todo` subían a Railway, que ya no existe. |
@@ -54,6 +69,9 @@ Todas solo **Runtime** (ninguna en Buildtime, para que los secretos no queden en
 | `GMAIL_REFRESH_TOKEN` | Token de la cuenta remitente (scope `gmail.send`). |
 | `GOOGLE_SERVICE_ACCOUNT_JSON` | JSON de la cuenta de servicio con edición en la hoja (`autoinsights@base-maestra-gn...`). Interpolación **literal**. |
 | `API_SECRET_KEY` | Clave para `POST /webhook`. |
+| `META_ACCESS_TOKEN` | Token de la API de WhatsApp (el mismo de WebHook-Seekop). Sin él no se manda el WhatsApp. |
+| `META_PHONE_NUMBER_ID` | Opcional; por defecto `1554017081120795` (+52 662 462 4947, GranAuto - AutoInsights). |
+| `WA_TEMPLATE_CITA` | Opcional; por defecto `cita_agendada_asesor` (Utilidad, es_MX, 3 variables: nombre, fecha y hora, correo). |
 | `PORT` | `8000` (el puerto expuesto en Coolify). |
 | `SPREADSHEET_ID`, `SHEET_NAME`, `WORKER_INTERVAL_SECONDS`, `WORKER_ENABLED`, `DEFAULT_TIMEZONE` | Opcionales (ver `.env.example`). |
 

@@ -4,6 +4,11 @@ Worker de Citas BDC: revisa la hoja "Calendar" y manda las invitaciones.
 Una fila se procesa cuando la casilla "Enviar" (L) está marcada y el
 "Estado Envío" (M) no empieza con "Enviado". Corre dentro de main.py como
 hilo en segundo plano, o solo con: python worker.py
+
+Los switches "Correos Citas APV" y "Mensajes Citas APV" de la pestaña Avisos
+deciden si se manda el correo y si, junto con él, se manda un WhatsApp al APV
+(ver avisos.py). Con los correos apagados las filas se quedan pendientes y se
+procesan al volver a encenderlos (las citas que ya pasaron se omiten).
 """
 import json
 import logging
@@ -17,6 +22,7 @@ from dotenv import load_dotenv
 
 load_dotenv()  # para correr local; en Railway las variables ya vienen del entorno
 
+import avisos
 from mailer import GmailSender, build_invite, get_timezone
 
 logger = logging.getLogger("apv_calendars.worker")
@@ -28,6 +34,7 @@ INTERVAL_SECONDS = int(os.getenv("WORKER_INTERVAL_SECONDS", "15"))
 # (Archivo > Configuración). DEFAULT_TIMEZONE solo aplica si no se puede leer.
 DEFAULT_TIMEZONE = os.getenv("DEFAULT_TIMEZONE", "America/Mexico_City")
 sheet_timezone = DEFAULT_TIMEZONE
+spreadsheet = None  # lo abre get_worksheet(); de aquí se leen Avisos y Datos APV
 
 EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$")
 
@@ -45,6 +52,11 @@ status = {
     "sent": 0,
     "skipped_past": 0,
     "errors": 0,
+    "correos_on": None,
+    "whatsapp_on": None,
+    "whatsapp_configured": avisos.whatsapp_configurado(),
+    "whatsapp_sent": 0,
+    "whatsapp_errors": 0,
 }
 
 
@@ -77,7 +89,7 @@ def config_problem():
 
 
 def get_worksheet():
-    global sheet_timezone
+    global sheet_timezone, spreadsheet
     import gspread
     from google.oauth2.service_account import Credentials
 
@@ -115,8 +127,29 @@ def is_pending(row: list) -> bool:
     return enviar in ("TRUE", "VERDADERO", "1") and not estado.startswith("Enviado")
 
 
-def process_row(ws, row_idx: int, row: list, sender: GmailSender) -> str:
-    """Procesa una fila. Regresa 'sent', 'past' o 'error'."""
+def avisar_por_whatsapp(cita: dict, local_dt: datetime) -> str:
+    """Manda el WhatsApp de la cita al APV. Regresa el texto para "Estado Envío"."""
+    tel = avisos.telefono_apv(avisos.leer_directorio(spreadsheet), cita["email_apv"], cita["apv"])
+    if not tel:
+        status["whatsapp_errors"] += 1
+        logger.warning(f"WhatsApp no enviado: {cita['apv']} ({cita['email_apv']}) no tiene teléfono válido en '{avisos.DIRECTORIO_TAB}'")
+        return f"WhatsApp ✗ sin teléfono en {avisos.DIRECTORIO_TAB}"
+    ok, error = avisos.enviar_whatsapp_cita(tel, cita["apv"], f"{local_dt:%d/%m/%Y} a las {local_dt:%H:%M}", cita["email_apv"])
+    if ok:
+        status["whatsapp_sent"] += 1
+        logger.info(f"WhatsApp de la cita enviado a {cita['apv']} ({tel})")
+        return "WhatsApp ✓"
+    status["whatsapp_errors"] += 1
+    logger.error(f"WhatsApp de la cita a {cita['apv']} ({tel}) falló: {error}")
+    return f"WhatsApp ✗ {error}"[:120]
+
+
+def process_row(ws, row_idx: int, row: list, sender: GmailSender, whatsapp: bool = False) -> str:
+    """Procesa una fila. Regresa 'sent', 'past' o 'error'.
+
+    Con whatsapp=True, después de mandar el correo avisa al APV por WhatsApp.
+    Si el WhatsApp falla la fila queda igual "Enviado" (el correo sí salió) y
+    el motivo se agrega al estado."""
     cita = row_to_cita(row)
     logger.info(f"Procesando fila {row_idx} — APV: {cita['apv']}")
     try:
@@ -136,8 +169,16 @@ def process_row(ws, row_idx: int, row: list, sender: GmailSender) -> str:
 
         ws.update_cell(row_idx, COL_ESTADO, "Procesando...")
         sender.send(msg)
-        ws.update_cell(row_idx, COL_ESTADO, f"Enviado ✓ — {_now_local():%d/%m/%Y %H:%M:%S}")
-        logger.info(f"Fila {row_idx} marcada como Enviado")
+        estado = f"Enviado ✓ — {_now_local():%d/%m/%Y %H:%M:%S}"
+        if whatsapp:
+            try:
+                estado += " · " + avisar_por_whatsapp(cita, local_dt)
+            except Exception as wa_err:  # el WhatsApp nunca debe tumbar el registro del correo
+                status["whatsapp_errors"] += 1
+                logger.error(f"Error avisando por WhatsApp (fila {row_idx}): {wa_err}", exc_info=True)
+                estado += f" · WhatsApp ✗ {type(wa_err).__name__}"
+        ws.update_cell(row_idx, COL_ESTADO, estado)
+        logger.info(f"Fila {row_idx} marcada como {estado}")
         return "sent"
 
     except Exception as err:
@@ -153,12 +194,16 @@ def process_row(ws, row_idx: int, row: list, sender: GmailSender) -> str:
 
 def scan_once(ws, sender: GmailSender) -> int:
     """Revisa la hoja una vez. Regresa cuántas filas procesó."""
+    control = avisos.leer_control(spreadsheet) if spreadsheet is not None else {"correos": True, "whatsapp": True}
+    status["correos_on"], status["whatsapp_on"] = control["correos"], control["whatsapp"]
+    if not control["correos"]:
+        return 0  # correos apagados: las filas esperan a que se vuelvan a encender
     values = ws.get_all_values()
     processed = 0
     for idx, row in enumerate(values[1:], start=2):
         if not is_pending(row):
             continue
-        result = process_row(ws, idx, row, sender)
+        result = process_row(ws, idx, row, sender, whatsapp=control["whatsapp"])
         processed += 1
         if result == "sent":
             status["sent"] += 1
@@ -183,7 +228,8 @@ def run_forever(stop_event: threading.Event = None):
     status["running"] = True
     logger.info(
         f"Worker iniciado — hoja '{SHEET_NAME}', cada {INTERVAL_SECONDS}s, "
-        f"remitente {sender.from_address} (cuenta {sender.sender})"
+        f"remitente {sender.from_address} (cuenta {sender.sender}), "
+        f"WhatsApp {'plantilla ' + avisos.WA_TEMPLATE_CITA if avisos.whatsapp_configurado() else 'sin META_ACCESS_TOKEN (no se mandará)'}"
     )
 
     while not stop_event.is_set():
