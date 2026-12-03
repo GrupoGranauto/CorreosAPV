@@ -18,7 +18,7 @@ Coolify: worker.py (cada 15 s) ──────────────┘  le
    └─► Gmail API ──► correo al APV ──► M = "Enviado ✓ — fecha"
 ```
 
-- **Remitente:** la cuenta autorizada por OAuth (hoy `bdccenter@grupogranauto.mx`).
+- **Remitente:** la cuenta autorizada por OAuth, hoy `notificaciones@autoinsights.mx` (desde el 3-dic-2026; antes `bdccenter@grupogranauto.mx`). Gmail reconoce el `.ics` y muestra **"Añadir al calendario"**; el organizador del evento es esa misma cuenta.
 - **Zona horaria:** el worker interpreta fecha/hora con la zona de la hoja (Archivo › Configuración; hoy `America/Hermosillo`).
 - **Citas pasadas:** no se envían; se marcan `Omitido — la cita ya pasó` y se desmarca la casilla.
 - **Errores:** se escriben en M como `ERROR: ...` y se desmarca la casilla. Para reintentar, corrige el dato y vuelve a marcar la casilla.
@@ -49,7 +49,7 @@ Todas solo **Runtime** (ninguna en Buildtime, para que los secretos no queden en
 | Variable | Descripción |
 |---|---|
 | `GMAIL_SENDER` | Cuenta que autorizó OAuth (dueña del refresh token). |
-| `GMAIL_FROM` | Remitente visible (opcional). Si es distinto de `GMAIL_SENDER`, debe estar verificado como "Enviar como" en esa cuenta. |
+| `GMAIL_FROM` | Remitente visible (opcional). Si es distinto de `GMAIL_SENDER`, debe estar verificado como "Enviar como" en esa cuenta; si no, Gmail lo reemplaza por `GMAIL_SENDER`. Por eso hoy los dos son `notificaciones@autoinsights.mx`. |
 | `GMAIL_CLIENT_ID` / `GMAIL_CLIENT_SECRET` | Cliente OAuth "App de escritorio" (Google Cloud › proyecto `gasme-bi` › Google Auth Platform › Clientes › *APV Calendars Railway*). |
 | `GMAIL_REFRESH_TOKEN` | Token de la cuenta remitente (scope `gmail.send`). |
 | `GOOGLE_SERVICE_ACCOUNT_JSON` | JSON de la cuenta de servicio con edición en la hoja (`autoinsights@base-maestra-gn...`). Interpolación **literal**. |
