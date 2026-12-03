@@ -1,0 +1,210 @@
+/**
+ * CITAS AGENDADAS EN KOMMO -> hojas "Citados" y "Calendar".
+ *
+ * Lo llama doPost (Prospectos-Sekoop.gs) con los leads ya extraídos de cada
+ * webhook de Kommo. Por cada lead con la casilla "cita agendada" marcada que
+ * no se haya registrado antes:
+ *   1. Agrega la fila en "Citados".
+ *   2. En "Calendar" (ARRAYFORMULA sobre Citados) marca "Enviar" (L) y pone
+ *      "Esperando..." (M).
+ * El servicio "Invitaciones Citas APV" (repo GrupoGranauto/CorreosAPV, en
+ * Coolify) lee "Calendar" y manda la invitación de calendario al APV.
+ *
+ * Restaurado el 3-dic-2026: este código se perdió en agosto al reemplazar el
+ * doPost del proyecto. Es el mismo de CorreosAPV/appsscript.js, sin su propio
+ * doPost/doGet ni token (doPost ya valida el token antes de llamarlo).
+ */
+
+const SHEET_CITADOS_K         = 'Citados';
+const SHEET_DESTINO_K         = 'Calendar';
+const CITA_FIELD_ID_K         = 1895392;   // Campo checkbox "cita agendada" en Kommo
+const KOMMO_SUBDOMAIN_K       = 'ventasdigitalesga';
+
+const COLUMNS_CITADOS_K = [
+  'Fecha registro', 'ID lead', 'Nombre lead', 'Etapa (status_id)',
+  'Pipeline ID', 'Responsable (user_id)', 'Presupuesto',
+  'Fuente (utm_source / loss_reason)', 'Fecha creación lead',
+  'URL en Kommo', 'BDC primer contacto', 'Agencia', 'Auto',
+  'APV', 'Celular', 'Fecha cita'
+];
+
+const CF_BDC_K      = 1856134;
+const CF_AGENCIA_K  = 1865916;
+const CF_AUTO_K     = 1866774;
+const CF_APV_K      = 1866776;
+const CF_CELULAR_K  = 1895066;
+const CF_FECHA_CITA_K = 1854482;
+
+// Mapa de columnas de Calendar (1-indexed)
+const COL_K = {
+  CHECKBOX: 12,  // L — Casilla de verificación
+  ESTADO: 13     // M — Estado del envío
+};
+
+const ESTADO_K = {
+  ESPERANDO: 'Esperando...'
+};
+
+const COLORES_K = {
+  ESPERANDO: { bg: '#FFF3CD', texto: '#856404' }   // 🟡 Amarillo
+};
+
+function procesarCitas_K(leads) {
+  const conCita = (leads || []).filter(function (lead) {
+    return _isCheckboxChecked_K(lead, CITA_FIELD_ID_K);
+  });
+  if (!conCita.length) return { written: 0, skipped: (leads || []).length };
+
+  // Solo se toma el lock cuando hay citas; doPost toma el suyo después.
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) {
+    console.error('Citas: no se pudo obtener el lock; se reintentará en el siguiente webhook del lead.');
+    return { written: 0, error: 'busy' };
+  }
+
+  try {
+    const ss           = SpreadsheetApp.getActiveSpreadsheet();
+    const sheetCitados = ss.getSheetByName(SHEET_CITADOS_K);
+    const props        = PropertiesService.getScriptProperties();
+    let written = 0;
+    let skipped = 0;
+    const filasNuevas = [];
+
+    conCita.forEach(function (lead) {
+      const propKey = 'cita_lead_' + lead.id;
+      if (props.getProperty(propKey)) { skipped++; return; }
+
+      if (_alreadyLogged_K(sheetCitados, lead.id)) {
+        props.setProperty(propKey, '1');
+        skipped++;
+        return;
+      }
+
+      sheetCitados.appendRow(_buildRow_K(lead));
+      SpreadsheetApp.flush();
+      filasNuevas.push(sheetCitados.getLastRow());
+      props.setProperty(propKey, '1');
+      written++;
+    });
+
+    // La fila en Calendar corresponde exactamente a la fila agregada en Citados.
+    const sheetCalendar = ss.getSheetByName(SHEET_DESTINO_K);
+    if (sheetCalendar) {
+      filasNuevas.forEach(function (targetRow) {
+        if (targetRow >= 2) {
+          sheetCalendar.getRange(targetRow, COL_K.CHECKBOX).setValue(true);
+          const celdaEstado = sheetCalendar.getRange(targetRow, COL_K.ESTADO);
+          celdaEstado.setValue(ESTADO_K.ESPERANDO);
+          celdaEstado.setBackground(COLORES_K.ESPERANDO.bg);
+          celdaEstado.setFontColor(COLORES_K.ESPERANDO.texto);
+          celdaEstado.setFontWeight('bold');
+        }
+      });
+      SpreadsheetApp.flush();
+    }
+
+    if (written) console.log('Citas: ' + written + ' cita(s) nueva(s) en Citados/Calendar.');
+    return { written: written, skipped: skipped };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function _isCheckboxChecked_K(lead, fieldId) {
+  if (!fieldId) return false;
+  const fields = lead.custom_fields || lead.custom_fields_values || [];
+  const list   = Array.isArray(fields) ? fields : Object.values(fields);
+  for (let i = 0; i < list.length; i++) {
+    const f = list[i];
+    if (!f) continue;
+    if (String(f.id) !== String(fieldId)) continue;
+    const values = f.values || (f.value !== undefined ? [{ value: f.value }] : []);
+    const arr    = Array.isArray(values) ? values : Object.values(values);
+    for (let j = 0; j < arr.length; j++) {
+      const item = arr[j];
+      if (item === null || item === undefined) continue;
+      const v = (typeof item === 'object') ? (item.value !== undefined ? item.value : item) : item;
+      if (v === true || v === 1 || v === '1' || v === 'true' || v === 'on') return true;
+    }
+  }
+  return false;
+}
+
+function _alreadyLogged_K(sheet, leadId) {
+  if (!leadId) return false;
+  const last = sheet.getLastRow();
+  if (last < 2) return false;
+  const idColIndex = COLUMNS_CITADOS_K.indexOf('ID lead') + 1;
+  const ids        = sheet.getRange(2, idColIndex, last - 1, 1).getValues();
+  const target     = String(leadId).trim();
+  for (let i = 0; i < ids.length; i++) {
+    if (String(ids[i][0]).trim() === target) return true;
+  }
+  return false;
+}
+
+function _buildRow_K(lead) {
+  const now = new Date();
+  const url = KOMMO_SUBDOMAIN_K && lead.id
+    ? 'https://' + KOMMO_SUBDOMAIN_K + '.kommo.com/leads/detail/' + lead.id
+    : '';
+  return [
+    now,
+    lead.id || '',
+    lead.name || '',
+    lead.status_id || '',
+    lead.pipeline_id || '',
+    lead.responsible_user_id || lead.main_user_id || '',
+    lead.price || lead.sale || '',
+    lead.utm_source || lead.loss_reason_name || '',
+    lead.created_at ? new Date(Number(lead.created_at) * 1000) : '',
+    url,
+    _getCustomFieldValue_K(lead, CF_BDC_K),
+    _getCustomFieldValue_K(lead, CF_AGENCIA_K),
+    _getCustomFieldValue_K(lead, CF_AUTO_K),
+    _getCustomFieldValue_K(lead, CF_APV_K),
+    _getCustomFieldValue_K(lead, CF_CELULAR_K),
+    _getDateTimeFieldValue_K(lead, CF_FECHA_CITA_K)
+  ];
+}
+
+function _getCustomFieldValue_K(lead, fieldId) {
+  if (!fieldId) return '';
+  const fields = lead.custom_fields || lead.custom_fields_values || [];
+  const list   = Array.isArray(fields) ? fields : Object.values(fields);
+  for (let i = 0; i < list.length; i++) {
+    const f = list[i];
+    if (!f) continue;
+    if (String(f.id) !== String(fieldId)) continue;
+    const values = f.values || (f.value !== undefined ? [{ value: f.value }] : []);
+    const arr    = Array.isArray(values) ? values : Object.values(values);
+    const out    = [];
+    for (let j = 0; j < arr.length; j++) {
+      const v    = arr[j];
+      if (v === null || v === undefined) continue;
+      const text = (typeof v === 'object') ? (v.value !== undefined ? v.value : '') : v;
+      if (text !== '' && text !== null && text !== undefined) out.push(text);
+    }
+    return out.join(', ');
+  }
+  return '';
+}
+
+function _getDateTimeFieldValue_K(lead, fieldId) {
+  if (!fieldId) return '';
+  const fields = lead.custom_fields || lead.custom_fields_values || [];
+  const list   = Array.isArray(fields) ? fields : Object.values(fields);
+  for (let i = 0; i < list.length; i++) {
+    const f = list[i];
+    if (!f || String(f.id) !== String(fieldId)) continue;
+    const values = f.values || (f.value !== undefined ? [f.value] : []);
+    const arr    = Array.isArray(values) ? values : Object.values(values);
+    if (!arr.length) return '';
+    const raw = (typeof arr[0] === 'object' && arr[0] !== null) ? arr[0].value : arr[0];
+    const ts  = parseInt(raw, 10);
+    if (isNaN(ts)) return '';
+    return new Date(ts * 1000);
+  }
+  return '';
+}
+
